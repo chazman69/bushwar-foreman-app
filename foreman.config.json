@@ -24,7 +24,8 @@
   "layers": {
     "layerFileRegex": "^map/Worlds/GrandReef/GrandReef_Layers/([^/]+)\\.layer$",
     "sharedLayers": ["default", "Forests", "Vegetation", "Water", "Roads1", "Roads2", "Dirt1", "Dirt2", "Footpaths1", "Footpaths2"],
-    "stickFile": "collaboration/LAYER-STICK.md"
+    "stickFile": "collaboration/LAYER-STICK.md",
+    "noiseKeys": ["\"Initial Day Time\""]
   },
   "prefabGuard": {
     "layersFolder": "map/Worlds/GrandReef/GrandReef_Layers",

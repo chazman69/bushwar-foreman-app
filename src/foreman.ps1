@@ -25,7 +25,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$script:ForemanVersion = '0.29.1'
+$script:ForemanVersion = '0.29.2'
 $script:ForemanRoot = Split-Path -Parent $PSScriptRoot   # repo root (src\..)
 
 # ------------------------------------------------------------- taskbar identity
@@ -894,14 +894,16 @@ function Test-SameLayerBody([string]$a, [string]$b) {
     # Two .layer files are the same work if they match once Workbench's regenerated header
     # lines are ignored: BSP (the spatial index), boundMins, boundMaxs - all near the top of
     # the file and rewritten on every save. Streams both files (vegetation layers are ~90 MB).
+    # v0.29.2: editor-noise lines (the time-of-day slider) are skipped wherever they sit.
     $hdr = '^\s*(BSP|boundMins|boundMaxs)(\s|$)'
+    Initialize-LayerScan
     $ra = New-Object System.IO.StreamReader($a)
     $rb = New-Object System.IO.StreamReader($b)
     try {
         $na = 0; $nb = 0
         while ($true) {
-            do { $la = $ra.ReadLine(); $na++ } while ($la -ne $null -and $na -le 12 -and $la -match $hdr)
-            do { $lb = $rb.ReadLine(); $nb++ } while ($lb -ne $null -and $nb -le 12 -and $lb -match $hdr)
+            do { $la = $ra.ReadLine(); $na++ } while ($la -ne $null -and (($na -le 12 -and $la -match $hdr) -or $null -ne [Bushwar.LayerNoise]::KeyOf($la)))
+            do { $lb = $rb.ReadLine(); $nb++ } while ($lb -ne $null -and (($nb -le 12 -and $lb -match $hdr) -or $null -ne [Bushwar.LayerNoise]::KeyOf($lb)))
             if ($la -eq $null -or $lb -eq $null) { return ($la -eq $null -and $lb -eq $null) }
             if ($la -cne $lb) { return $false }
         }
@@ -965,12 +967,12 @@ function Merge-LayerProven([string]$repo, [string]$path) {
         if ($three.TheirsChanged -eq 0) {
             Run-Git $repo @('checkout', '--ours', '--', $path) | Out-Null      # --ours == master during a rebase
             Run-Git $repo @('add', '--', $path) | Out-Null
-            return @{ Side = 'ours'; Detail = 'your side was only a Workbench re-save - kept the team version' }
+            return @{ Side = 'ours'; Detail = "your side was only a Workbench re-save or the editor's time-of-day - kept the team version" }
         }
         if ($three.OursChanged -eq 0) {
             Run-Git $repo @('checkout', '--theirs', '--', $path) | Out-Null
             Run-Git $repo @('add', '--', $path) | Out-Null
-            return @{ Side = 'theirs'; Detail = "the teammate's side was only a Workbench re-save - kept yours" }
+            return @{ Side = 'theirs'; Detail = "the teammate's side was only a Workbench re-save or the editor's time-of-day - kept yours" }
         }
         $b2 = Join-Path $work 'base.layer'; $t2 = Join-Path $work 'theirs.layer'; $m = Join-Path $work 'merged.layer'
         [Bushwar.LayerMerge]::CopyWithHeader($base, $ours, $b2)
@@ -2095,6 +2097,105 @@ namespace Bushwar
         }
     }
 
+    // v0.29.2 EDITOR NOISE: property lines Workbench writes from the EDITOR's own state, not
+    // from anything built. Today that is "Initial Day Time" on the world's
+    // TimeAndWeatherManager: the time-of-day slider in the editor re-saves it into
+    // default.layer (29 of the last 150 default.layer commits changed it). Joe's
+    // 2026-11-25 STOP was exactly this: his 5.013 against master's 12.203, nothing else.
+    // Noise lines compare equal whatever their value, a layer changed only there is a
+    // re-save, and master's value wins in a merge and at ship. Keys come from
+    // foreman.config.json layers.noiseKeys (the line's text up to the value, quotes included).
+    public static class LayerNoise
+    {
+        public static string[] Keys = new string[] { "\"Initial Day Time\"" };
+
+        // the noise key line s[a..b) starts with (any indentation), or null
+        public static string KeyOf(string s, int a, int b)
+        {
+            if (s == null) return null;
+            while (a < b && (s[a] == ' ' || s[a] == '\t')) a++;
+            if (a >= b) return null;
+            foreach (string k in Keys)
+            {
+                if (string.IsNullOrEmpty(k) || b - a < k.Length || s[a] != k[0]) continue;
+                if (string.CompareOrdinal(s, a, k, 0, k.Length) != 0) continue;
+                int after = a + k.Length;
+                if (after == b || s[after] == ' ' || s[after] == '\t' || s[after] == '\r') return k;
+            }
+            return null;
+        }
+
+        public static string KeyOf(string line) { return line == null ? null : KeyOf(line, 0, line.Length); }
+
+        // byte form (CopyWithHeader works on bytes); keys are plain ASCII
+        public static string KeyOf(byte[] s, int a, int b)
+        {
+            while (a < b && (s[a] == ' ' || s[a] == '\t')) a++;
+            if (a >= b) return null;
+            foreach (string k in Keys)
+            {
+                if (string.IsNullOrEmpty(k) || b - a < k.Length || s[a] != (byte)k[0]) continue;
+                bool ok = true;
+                for (int j = 0; j < k.Length; j++) if (s[a + j] != (byte)k[j]) { ok = false; break; }
+                if (!ok) continue;
+                int after = a + k.Length;
+                if (after == b || s[after] == ' ' || s[after] == '\t' || s[after] == '\r') return k;
+            }
+            return null;
+        }
+
+        // work with every noise line set back to head's (the k-th line of a key takes head's
+        // k-th line of that key; line endings stay work's). Same object when nothing differs.
+        public static string Pin(string work, string head)
+        {
+            if (work == null || head == null) return work;
+            bool any = false;
+            foreach (string k in Keys) if (!string.IsNullOrEmpty(k) && work.IndexOf(k, StringComparison.Ordinal) >= 0) { any = true; break; }
+            if (!any) return work;
+            Dictionary<string, List<string>> want = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+            int p = 0;
+            while (p <= head.Length)
+            {
+                int e = head.IndexOf('\n', p); if (e < 0) e = head.Length;
+                int b = e; if (b > p && head[b - 1] == '\r') b--;
+                string key = KeyOf(head, p, b);
+                if (key != null)
+                {
+                    List<string> l; if (!want.TryGetValue(key, out l)) { l = new List<string>(); want[key] = l; }
+                    l.Add(head.Substring(p, b - p));
+                }
+                if (e >= head.Length) break;
+                p = e + 1;
+            }
+            StringBuilder sb = null;
+            Dictionary<string, int> seen = new Dictionary<string, int>(StringComparer.Ordinal);
+            int last = 0;
+            p = 0;
+            while (p <= work.Length)
+            {
+                int e = work.IndexOf('\n', p); if (e < 0) e = work.Length;
+                int b = e; if (b > p && work[b - 1] == '\r') b--;
+                string key = KeyOf(work, p, b);
+                if (key != null)
+                {
+                    int n; seen.TryGetValue(key, out n); seen[key] = n + 1;
+                    List<string> l;
+                    if (want.TryGetValue(key, out l) && n < l.Count && (b - p != l[n].Length || string.CompareOrdinal(work, p, l[n], 0, b - p) != 0))
+                    {
+                        if (sb == null) sb = new StringBuilder(work.Length);
+                        sb.Append(work, last, p - last).Append(l[n]);
+                        last = b;
+                    }
+                }
+                if (e >= work.Length) break;
+                p = e + 1;
+            }
+            if (sb == null) return work;
+            sb.Append(work, last, work.Length - last);
+            return sb.ToString();
+        }
+    }
+
     // v0.26: "is this layer save a pure re-save?" by CONTENT, not by entity count.
     // The old count test (v0.21) called a session churn whenever the number of `coords`
     // lines matched HEAD - but moving a road's spline points, nudging a building or
@@ -2163,7 +2264,7 @@ namespace Bushwar
             {
                 string t = lines[i].Trim();
                 depth += Depth(t);
-                if (depth > 0 && t.Length > 0) sb.Append('\n').Append(Norm(t));
+                if (depth > 0 && t.Length > 0 && LayerNoise.KeyOf(t) == null) sb.Append('\n').Append(Norm(t));   // v0.29.2: editor noise left out
                 i++;
             }
             return i;
@@ -2178,7 +2279,7 @@ namespace Bushwar
             {
                 string raw = lines[i];
                 string t = raw.Trim();
-                if (t.Length == 0) { i++; continue; }
+                if (t.Length == 0 || LayerNoise.KeyOf(t) != null) { i++; continue; }   // v0.29.2: editor noise left out
                 bool top = raw[0] != ' ' && raw[0] != '\t';
                 if (!(top && t.EndsWith("{")))
                 {
@@ -2196,7 +2297,7 @@ namespace Bushwar
                     {
                         string r2 = lines[i];
                         string t2 = r2.Trim();
-                        if (t2.Length == 0) { i++; continue; }
+                        if (t2.Length == 0 || LayerNoise.KeyOf(t2) != null) { i++; continue; }
                         if (t2 == "}" && r2[0] == '}') { i++; break; }   // end of the group
                         if (t2.EndsWith("{"))
                         {
@@ -2237,7 +2338,12 @@ namespace Bushwar
                 int lb = eb - ib; if (lb > 0 && b[eb - 1] == '\r') lb--;
                 if (!(la == lb && string.CompareOrdinal(a, ia, b, ib, la) == 0))
                 {
-                    if (!string.Equals(Norm(a.Substring(ia, la)), Norm(b.Substring(ib, lb)), StringComparison.Ordinal)) return false;
+                    if (!string.Equals(Norm(a.Substring(ia, la)), Norm(b.Substring(ib, lb)), StringComparison.Ordinal))
+                    {
+                        // v0.29.2: the same editor-noise line with another value is still the same world
+                        string ka = LayerNoise.KeyOf(a, ia, ia + la);
+                        if (ka == null || !string.Equals(ka, LayerNoise.KeyOf(b, ib, ib + lb), StringComparison.Ordinal)) return false;
+                    }
                 }
                 ia = ea + 1; ib = eb + 1;
             }
@@ -2311,6 +2417,7 @@ namespace Bushwar
                 while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t')) b--;
                 if (a == b) continue;
                 if (IsHeaderLine(s, a, b)) continue;   // Workbench regenerates these, wherever they sit (default.layer keeps them inside its world { } block)
+                if (LayerNoise.KeyOf(s, a, b) != null) continue;   // v0.29.2: editor noise (the time-of-day slider) is nobody's work
                 int d = 0;
                 for (int k = a; k < b; k++) { char ch = s[k]; if (ch == '{') d++; else if (ch == '}') d--; }
                 bool opens = s[b - 1] == '{';
@@ -2439,37 +2546,63 @@ namespace Bushwar
             }
         }
 
-        // copy src to dst with its BSP/boundMins/boundMaxs lines (first 12 lines) replaced by
-        // hdrFrom's, byte for byte everywhere else - so merge-file never trips on the header
+        // copy src to dst with its BSP/boundMins/boundMaxs lines (first 12 lines) AND its
+        // editor-noise lines (anywhere, v0.29.2) replaced by hdrFrom's, byte for byte
+        // everywhere else - so merge-file never trips on the header or the editor clock, and
+        // hdrFrom's (master's) value is the one that survives.
         public static void CopyWithHeader(string src, string hdrFrom, string dst)
         {
             Dictionary<string, byte[]> want = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            Dictionary<string, List<byte[]>> noise = new Dictionary<string, List<byte[]>>(StringComparer.Ordinal);
             byte[] h = File.ReadAllBytes(hdrFrom);
             int pos = 0;
-            for (int line = 0; line < 12 && pos < h.Length; line++)
+            for (int line = 0; pos < h.Length; line++)
             {
                 int e = Array.IndexOf(h, (byte)'\n', pos); if (e < 0) e = h.Length;
-                string key = HdrKey(h, pos, e);
-                if (key != null && !want.ContainsKey(key)) { byte[] l = new byte[e - pos]; Array.Copy(h, pos, l, 0, e - pos); want[key] = l; }
+                string key = line < 12 ? HdrKey(h, pos, e) : null;
+                if (key != null) { if (!want.ContainsKey(key)) want[key] = Slice(h, pos, e); }
+                else
+                {
+                    string nk = LayerNoise.KeyOf(h, pos, e);
+                    if (nk != null)
+                    {
+                        List<byte[]> l; if (!noise.TryGetValue(nk, out l)) { l = new List<byte[]>(); noise[nk] = l; }
+                        l.Add(Slice(h, pos, e));
+                    }
+                }
                 pos = e + 1;
             }
             byte[] s = File.ReadAllBytes(src);
+            Dictionary<string, int> seen = new Dictionary<string, int>(StringComparer.Ordinal);
             using (FileStream o = new FileStream(dst, FileMode.Create, FileAccess.Write))
             {
                 pos = 0;
-                for (int line = 0; line < 12 && pos < s.Length; line++)
+                for (int line = 0; pos < s.Length; line++)
                 {
+                    if (line >= 12 && noise.Count == 0) { o.Write(s, pos, s.Length - pos); break; }   // no noise to align: the rest as is, in one write
                     int e = Array.IndexOf(s, (byte)'\n', pos); if (e < 0) e = s.Length;
-                    string key = HdrKey(s, pos, e);
-                    byte[] rep;
-                    if (key != null && want.TryGetValue(key, out rep)) o.Write(rep, 0, rep.Length);
+                    byte[] rep = null;
+                    string key = line < 12 ? HdrKey(s, pos, e) : null;
+                    if (key != null) want.TryGetValue(key, out rep);
+                    else if (noise.Count > 0)
+                    {
+                        string nk = LayerNoise.KeyOf(s, pos, e);
+                        if (nk != null)
+                        {
+                            int n; seen.TryGetValue(nk, out n); seen[nk] = n + 1;
+                            List<byte[]> l;
+                            if (noise.TryGetValue(nk, out l) && n < l.Count) rep = l[n];
+                        }
+                    }
+                    if (rep != null) o.Write(rep, 0, rep.Length);
                     else o.Write(s, pos, e - pos);
                     if (e < s.Length) o.WriteByte((byte)'\n');
                     pos = e + 1;
                 }
-                if (pos < s.Length) o.Write(s, pos, s.Length - pos);
             }
         }
+
+        static byte[] Slice(byte[] b, int from, int to) { byte[] l = new byte[to - from]; Array.Copy(b, from, l, 0, to - from); return l; }
 
         static string HdrKey(byte[] b, int from, int to)
         {
@@ -2494,6 +2627,13 @@ namespace Bushwar
 function Initialize-LayerScan {
     if (-not ('Bushwar.LayerScan' -as [type])) {
         Add-Type -TypeDefinition $script:LayerScanSource -Language CSharp
+    }
+    if (-not $script:NoiseKeysSet) {
+        # v0.29.2: editor-noise keys from foreman.config.json layers.noiseKeys ([] = none)
+        if ($script:Cfg -and $script:Cfg.PSObject.Properties['layers'] -and $script:Cfg.layers.PSObject.Properties['noiseKeys']) {
+            [Bushwar.LayerNoise]::Keys = [string[]]@($script:Cfg.layers.noiseKeys | Where-Object { $_ })
+        }
+        $script:NoiseKeysSet = $true
     }
 }
 
@@ -2956,9 +3096,200 @@ function Confirm-LayerGuard {
     if ($lg.Churn.Count -gt 0) {
         foreach ($p in $lg.Churn) { Run-Git $script:MapRepo @('checkout', '--', $p) | Out-Null }
         $names = ($lg.Churn | ForEach-Object { Split-Path $_ -Leaf }) -join ', '
-        $out.Notes += "[OK] Left out $(@($lg.Churn).Count) layer re-save(s) whose content is identical to master's: $names (Workbench save noise; kept in the safety snapshot)."
+        $out.Notes += "[OK] Left out $(@($lg.Churn).Count) layer re-save(s) whose content is identical to master's: $names (Workbench save noise, such as the editor's time-of-day slider; kept in the safety snapshot)."
         $out.Replan = $true
     }
+    # v0.29.2: a layer that really ships keeps master's editor-noise lines (the time-of-day
+    # slider), so a builder's scrub never moves the world clock or clashes with the next one.
+    $pinned = @()
+    foreach ($p in @(@($lg.Base) + @($lg.Edits))) {
+        try { if (Set-LayerNoiseToHead $p) { $pinned += (Split-Path $p -Leaf) } } catch { }
+    }
+    if ($pinned.Count -gt 0) {
+        $out.Notes += "[OK] Kept the team's world start time in $($pinned -join ', '): your change there was the editor's time-of-day slider, not world work (kept in the safety snapshot)."
+    }
+    return $out
+}
+
+function Set-LayerNoiseToHead([string]$rel) {
+    # $true when the working layer's editor-noise lines were set back to HEAD's (v0.29.2)
+    Initialize-LayerScan
+    if (@([Bushwar.LayerNoise]::Keys).Count -eq 0) { return $false }
+    $full = Join-Path $script:MapRepo $rel
+    if (-not (Test-Path -LiteralPath $full)) { return $false }
+    $work = [System.IO.File]::ReadAllText($full, [System.Text.Encoding]::UTF8)
+    if (@([Bushwar.LayerNoise]::Keys | Where-Object { $_ -and $work.IndexOf($_, [StringComparison]::Ordinal) -ge 0 }).Count -eq 0) { return $false }   # most layers: no noise line at all
+    $head = Read-GitText 'HEAD' $rel
+    if ($null -eq $head) { return $false }
+    $fs = [System.IO.File]::OpenRead($full)
+    try { $b3 = New-Object byte[] 3; $nb = $fs.Read($b3, 0, 3) } finally { $fs.Dispose() }
+    $bom = ($nb -eq 3 -and $b3[0] -eq 0xEF -and $b3[1] -eq 0xBB -and $b3[2] -eq 0xBF)
+    $fixed = [Bushwar.LayerNoise]::Pin($work, $head)
+    if ([object]::ReferenceEquals($fixed, $work) -or $fixed -ceq $work) { return $false }
+    [System.IO.File]::WriteAllText($full, $fixed, (New-Object System.Text.UTF8Encoding($bom)))
+    return $true
+}
+
+# ---- DEPENDENCY GUARD (v0.29.2). Workbench adds an addon to map/addon.gproj's Dependencies
+# whenever that addon is loaded next to the map and something touches it - including a
+# design session's bridge Workbench on a builder's PC. Shipped, that line makes EVERY
+# builder's Grand Reef (and the server) need the addon. Joe's 2026-11-25 "usnure" ship was
+# exactly that: the buildings addon added, nothing placed from it. So a new dependency
+# ships only when this ship places something that comes from that addon (or Foreman can't
+# find the addon to check - then it ships, so nobody's placement gets stripped).
+
+function Get-GprojDependencies([string]$text) {
+    if (-not $text) { return @() }
+    $m = [regex]::Match($text, '(?s)Dependencies\s*\{(.*?)\}')
+    if (-not $m.Success) { return @() }
+    return @([regex]::Matches($m.Groups[1].Value, '"([0-9A-Fa-f]{16})"') | ForEach-Object { $_.Groups[1].Value.ToUpper() } | Select-Object -Unique)
+}
+
+function Remove-GprojDependencies([string]$text, [string[]]$Guids) {
+    # the same text with those GUIDs taken out of its Dependencies block; everything else as is
+    $m = [regex]::Match($text, '(?s)Dependencies\s*\{(.*?)\}')
+    if (-not $m.Success) { return $text }
+    $body = $m.Groups[1].Value
+    foreach ($g in @($Guids)) {
+        $q = '"' + [regex]::Escape($g) + '"'
+        $re = New-Object System.Text.RegularExpressions.Regex(('[ \t]' + $q), 'IgnoreCase')
+        if ($re.IsMatch($body)) { $body = $re.Replace($body, '', 1) }       # " GUID" after another token
+        else { $body = [regex]::Replace($body, $q + '[ \t]?', '', 'IgnoreCase') }   # first on its line
+    }
+    return $text.Substring(0, $m.Groups[1].Index) + $body + $text.Substring($m.Groups[1].Index + $m.Groups[1].Length)
+}
+
+function Get-AddonRootByGuid([string]$Guid) {
+    # the folder of the addon with that GUID on this PC (loose project or Workshop download), or $null
+    foreach ($r in @(Get-AddonContentRoots)) {
+        foreach ($g in @(Get-ChildItem -LiteralPath $r -Filter '*.gproj' -File -ErrorAction SilentlyContinue)) {
+            try {
+                if ([regex]::IsMatch([System.IO.File]::ReadAllText($g.FullName), '(?m)^\s*GUID\s+"' + $Guid + '"', 'IgnoreCase')) { return $r }
+            } catch { }
+        }
+    }
+    foreach ($b in (Get-AddonBases)) {
+        if (-not $b -or -not (Test-Path -LiteralPath $b)) { continue }
+        foreach ($d in @(Get-ChildItem -LiteralPath $b -Directory -Recurse -Depth 1 -ErrorAction SilentlyContinue)) {
+            if ($d.Name -match ('_' + $Guid + '$')) { return $d.FullName }
+        }
+    }
+    return $null
+}
+
+function Get-NewPrefabPaths($Plan) {
+    # prefab paths the changed layers use that their committed copies don't (= newly placed kinds)
+    Initialize-LayerScan
+    $new = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($p in @($Plan.Other)) {
+        if ($p -notlike '*.layer') { continue }
+        $full = Join-Path $script:MapRepo $p
+        if (-not (Test-Path -LiteralPath $full)) { continue }
+        $head = Read-GitText 'HEAD' $p
+        $had = New-Object 'System.Collections.Generic.HashSet[string]'
+        if ($null -ne $head) { $had = [Bushwar.LayerScan]::PrefabRefs($head) }
+        foreach ($e in [Bushwar.LayerScan]::PrefabRefs([System.IO.File]::ReadAllText($full, [System.Text.Encoding]::UTF8))) {
+            if (-not $had.Contains($e)) { [void]$new.Add($e.Substring($e.IndexOf('|') + 1)) }
+        }
+    }
+    return ,$new
+}
+
+function Test-DependencyUsed {
+    # $true when one of $NewPaths lives in that addon, or the addon can't be found to check
+    param([string]$Guid, $NewPaths, [string]$Root = '__find__')
+    if ($null -eq $NewPaths -or $NewPaths.Count -eq 0) { return $false }   # nothing newly placed: can't need it
+    if ($Root -eq '__find__') { $Root = Get-AddonRootByGuid $Guid }
+    if (-not $Root) { return $true }
+    foreach ($p in $NewPaths) { if (Test-Path -LiteralPath (Join-Path $Root $p)) { return $true } }
+    $paks = @(Get-ChildItem -LiteralPath $Root -Filter '*.pak' -File -Recurse -Depth 2 -ErrorAction SilentlyContinue)
+    foreach ($pk in $paks) {
+        try {
+            $files = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+            foreach ($f in [Bushwar.PakIndex]::Files($pk.FullName)) { [void]$files.Add($f) }
+            foreach ($p in $NewPaths) { if ($files.Contains($p)) { return $true } }
+        } catch { return $true }   # can't read the pack: don't guess, ship it
+    }
+    return $false
+}
+
+$script:DepCache = @{ Key = ''; Value = $null }
+
+function Get-DependencyChange($Plan) {
+    # @{ Added; Unused; Kept } for map/addon.gproj in this ship (cached per file state)
+    $rel = 'map/addon.gproj'
+    $none = @{ Added = @(); Unused = @(); Kept = @() }
+    if (@($Plan.Other) -notcontains $rel) { return $none }
+    $full = Join-Path $script:MapRepo $rel
+    if (-not (Test-Path -LiteralPath $full)) { return $none }
+    $stamp = @(@($Plan.Other) | ForEach-Object {
+        $f = Join-Path $script:MapRepo $_
+        if (Test-Path -LiteralPath $f) { $i = Get-Item -LiteralPath $f; "$_|$($i.Length)|$($i.LastWriteTimeUtc.Ticks)" } else { "$_|gone" }
+    }) -join ';'
+    $key = "$((Run-Git $script:MapRepo @('rev-parse', 'HEAD')).Out)|$stamp"
+    if ($script:DepCache.Key -eq $key) { return $script:DepCache.Value }
+    $out = $none
+    try {
+        $head = Read-GitText 'HEAD' $rel
+        if ($null -ne $head) {
+            $had = @(Get-GprojDependencies $head)
+            $added = @(Get-GprojDependencies ([System.IO.File]::ReadAllText($full)) | Where-Object { $had -notcontains $_ })
+            if ($added.Count -gt 0) {
+                $out = @{ Added = $added; Unused = @(); Kept = @() }
+                $newPaths = Get-NewPrefabPaths $Plan
+                foreach ($g in $added) {
+                    if (Test-DependencyUsed -Guid $g -NewPaths $newPaths) { $out.Kept += $g } else { $out.Unused += $g }
+                }
+            }
+        }
+    } catch {
+        $out = $none   # any doubt: ship as is
+    }
+    $script:DepCache = @{ Key = $key; Value = $out }
+    return $out
+}
+
+function Get-AddonDisplayName([string]$Guid) {
+    $n = (Get-DependencyNames)[$Guid.ToUpper()]
+    if ($n) { return "$n ($Guid)" }
+    try {
+        $r = Get-AddonRootByGuid $Guid
+        if ($r) {
+            foreach ($g in @(Get-ChildItem -LiteralPath $r -Filter '*.gproj' -File -ErrorAction SilentlyContinue)) {
+                $m = [regex]::Match([System.IO.File]::ReadAllText($g.FullName), '(?m)^\s*TITLE\s+"([^"]+)"')
+                if ($m.Success) { return "$($m.Groups[1].Value) ($Guid)" }
+            }
+        }
+    } catch { }
+    return $Guid
+}
+
+function Confirm-DependencyGuard {
+    # Runs after the layer guard. Returns @{ Proceed; Replan; Notes }. Never blocks.
+    param($Plan)
+    $out = @{ Proceed = $true; Replan = $false; Notes = @() }
+    $dc = Get-DependencyChange $Plan
+    if ($dc.Kept.Count -gt 0) {
+        $names = (@($dc.Kept | ForEach-Object { Get-AddonDisplayName $_ })) -join ', '
+        $out.Notes += "[WARN] Grand Reef's addon list gains $names - something you placed comes from it, so it ships. Every builder and the server now need that addon: post it in the group chat."
+    }
+    if ($dc.Unused.Count -eq 0) { return $out }
+    $rel = 'map/addon.gproj'
+    $full = Join-Path $script:MapRepo $rel
+    $head = Read-GitText 'HEAD' $rel
+    $bytes = [System.IO.File]::ReadAllBytes($full)
+    $bom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+    $fixed = Remove-GprojDependencies ([System.IO.File]::ReadAllText($full)) $dc.Unused
+    if ($null -ne $head -and $fixed.Replace("`r`n", "`n") -ceq $head.Replace("`r`n", "`n")) {
+        $r = Run-Git $script:MapRepo @('checkout', '--', $rel)
+        if ($r.Code -ne 0) { throw "Couldn't restore $rel from master: $($r.Out)" }
+    } else {
+        [System.IO.File]::WriteAllText($full, $fixed, (New-Object System.Text.UTF8Encoding($bom)))
+    }
+    $names = (@($dc.Unused | ForEach-Object { Get-AddonDisplayName $_ })) -join ', '
+    $out.Notes += "[OK] Left out $names from Grand Reef's addon list: Workbench added it, but nothing you placed this session uses it, and shipping it would make every builder need that addon (kept in the safety snapshot). Meant to add it? Post in the group chat."
+    $out.Replan = $true
+    $script:DepCache = @{ Key = ''; Value = $null }
     return $out
 }
 
@@ -3746,9 +4077,12 @@ function Refresh-Plan {
             if ($s -and (Get-StickGate $lg.Base $s.Holder (Get-MyName)) -eq 'blocked') { $wait = $s.Holder }
         } catch { }
     }
+    $dc = @{ Added = @(); Unused = @(); Kept = @() }
+    try { $dc = Get-DependencyChange $plan } catch { }
     foreach ($n in ($plan.RealTiles.Keys | Sort-Object)) { $items += "SCULPT  tile $n  (ships)" }
     foreach ($p in $plan.Other) {
         if ($lg.Churn -contains $p) { $items += "churn   $p  - re-save, content identical to master (left out, kept in snapshot)" }
+        elseif ($p -eq 'map/addon.gproj' -and $dc.Unused.Count -gt 0) { $items += "addons  $p  - Workbench added $(@($dc.Unused).Count) addon(s) to Grand Reef's list that nothing you placed uses (left out, kept in snapshot)" }
         elseif ($lg.Base -contains $p -and $wait) { $items += "BASE    $p  (WAITS - $wait holds the stick; nothing ships until they hand it back)" }
         elseif ($lg.Base -contains $p) { $items += "BASE    $p  (ships - base layer)" }
         elseif ($lg.Edits -contains $p) { $items += "LAYER   $p  (ships)" }
@@ -3964,6 +4298,16 @@ $ui.btnConfirmShip.Add_Click({
             $plan = Refresh-Plan
             if (($plan.RealTiles.Count + $plan.Other.Count) -eq 0) {
                 Log '[OK] Only Workbench re-saves were left (content identical to the team copy) - nothing to ship. You can close Foreman now.'
+                return
+            }
+        }
+        # DEPENDENCY GUARD (v0.29.2): a Grand Reef dependency nothing you placed uses stays out
+        $dguard = Confirm-DependencyGuard $script:PendingPlan
+        foreach ($n in $dguard.Notes) { Log $n }
+        if ($dguard.Replan) {
+            $plan = Refresh-Plan
+            if (($plan.RealTiles.Count + $plan.Other.Count) -eq 0) {
+                Log '[OK] Nothing left to ship: the only change was Workbench adding an addon to Grand Reef''s list, and nothing you placed uses it. You can close Foreman now.'
                 return
             }
         }
@@ -4414,6 +4758,73 @@ if ($SmokeTest) {
     Write-Host "SMOKE: churn by content -> regrouped=$sameRe moved-point=$sameMv nudged=$sameNd removed=$sameRm (expect True/False/False/False)"
     if (-not $sameRe -or $sameMv -or $sameNd -or $sameRm -or ($removed -eq $lone)) {
         Write-Host 'SMOKE: CONTENT CHURN FAILED'
+        exit 1
+    }
+    # editor noise (v0.29.2): Joe's 2026-11-25 STOP. The time-of-day slider alone is a re-save,
+    # with a real edit it isn't; at ship the clock goes back to master's; in a clash the
+    # builder's clock-only side counts as unchanged, and a real edit + clock combines cleanly.
+    $wx = @('GenericWorldEntity world {', ' BSP 14323 1 1261', ' boundMins -220 -100 -181', '}',
+        'TimeAndWeatherManagerEntity GR_Weather : "{A3BAF78F6F03315B}Prefabs/World/Game/TimeAndWeatherManager.et" {',
+        ' coords 0 0 0', ' "Initial Day Time" 12.304', ' Year 1977', '}',
+        'GenericEntity Hut_A : "{1111111111111111}P/hut.et" {', ' coords 10 5 20', '}',
+        'GenericEntity Hut_B : "{1111111111111111}P/hut.et" {', ' coords 50 5 60', '}', '') -join "`n"
+    $wxClock = $wx.Replace('"Initial Day Time" 12.304', '"Initial Day Time" 5.013')
+    $wxReal = $wxClock.Replace('Year 1977', 'Year 1978')
+    $nClock = [Bushwar.LayerCanon]::SameContent($wxClock, $wx)
+    $nClockCrlf = [Bushwar.LayerCanon]::SameContent($wxClock.Replace("`n", "`r`n"), $wx)
+    $nReal = [Bushwar.LayerCanon]::SameContent($wxReal, $wx)
+    $pinTxt = [Bushwar.LayerNoise]::Pin($wxReal.Replace("`n", "`r`n"), $wx)
+    $pinOk = ($pinTxt -ceq $wx.Replace('Year 1977', 'Year 1978').Replace("`n", "`r`n"))
+    $pinNone = [object]::ReferenceEquals([Bushwar.LayerNoise]::Pin($wx, $wx), $wx)
+    $nzDir = Join-Path $env:TEMP "foreman-noise-$PID"
+    New-Item -ItemType Directory -Path $nzDir -Force | Out-Null
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $fB = Join-Path $nzDir 'base.layer'; $fO = Join-Path $nzDir 'ours.layer'; $fT = Join-Path $nzDir 'theirs.layer'; $fT2 = Join-Path $nzDir 'theirs2.layer'
+    # master since: a teammate's clock 12.203, Hut_A moved; the builder: clock 5.013 only / clock + a new hut
+    $ours = $wx.Replace('"Initial Day Time" 12.304', '"Initial Day Time" 12.203').Replace('coords 10 5 20', 'coords 11 5 20').Replace('BSP 14323 1 1261', 'BSP 14323 1 1262')
+    $theirs2 = $wxClock + "GenericEntity Hut_C : `"{1111111111111111}P/hut.et`" {`n coords 90 5 90`n}`n"
+    [System.IO.File]::WriteAllText($fB, $wx, $utf8); [System.IO.File]::WriteAllText($fO, $ours, $utf8)
+    [System.IO.File]::WriteAllText($fT, $wxClock, $utf8); [System.IO.File]::WriteAllText($fT2, $theirs2, $utf8)
+    $three1 = New-Object 'Bushwar.LayerMerge+Three' -ArgumentList $fB, $fO, $fT
+    $three2 = New-Object 'Bushwar.LayerMerge+Three' -ArgumentList $fB, $fO, $fT2
+    $b2 = Join-Path $nzDir 'b2.layer'; $t2 = Join-Path $nzDir 't2.layer'; $mg = Join-Path $nzDir 'merged.layer'
+    [Bushwar.LayerMerge]::CopyWithHeader($fB, $fO, $b2)
+    [Bushwar.LayerMerge]::CopyWithHeader($fT2, $fO, $t2)
+    Copy-Item -LiteralPath $fO -Destination $mg -Force
+    & $script:Git merge-file -q $mg $b2 $t2 2>$null
+    $mfCode = $LASTEXITCODE
+    $mergedTxt = [System.IO.File]::ReadAllText($mg)
+    $proof = $three2.Check($mg)
+    $mergedOk = ($mfCode -eq 0 -and $proof -eq 'OK' -and $mergedTxt.Contains('"Initial Day Time" 12.203') -and $mergedTxt.Contains('Hut_C') -and $mergedTxt.Contains('coords 11 5 20'))
+    Remove-Item $nzDir -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Host "SMOKE: editor noise -> clock-only=$nClock crlf=$nClockCrlf real=$nReal | pinned=$pinOk untouched=$pinNone | clash clock-only theirs-changed=$($three1.TheirsChanged) | clock+hut merge=$mfCode proof=$proof kept-master-clock+hut=$mergedOk (expect True/True/False | True/True | 0 | 0/OK/True)"
+    if (-not $nClock -or -not $nClockCrlf -or $nReal -or -not $pinOk -or -not $pinNone -or $three1.TheirsChanged -ne 0 -or -not $mergedOk) {
+        Write-Host 'SMOKE: EDITOR NOISE FAILED'
+        exit 1
+    }
+    # dependency guard (v0.29.2): Joe's "usnure" ship - Workbench added the buildings addon to
+    # Grand Reef's list with nothing placed from it. Unused -> taken out (the file back to
+    # master's byte for byte); a new placement that lives in that addon -> kept.
+    $gpHead = "GameProject {`r`n ID `"GrandReef`"`r`n Dependencies {`r`n  `"58D0FB3206B6F859`" `"7C8AF77243A9BDF1`"`r`n }`r`n}`r`n"
+    $gpWork = $gpHead.Replace('"7C8AF77243A9BDF1"', '"7C8AF77243A9BDF1" "6B06D0832766A4BB"')
+    $gpFirst = $gpHead.Replace('  "58D0FB3206B6F859"', '  "6B06D0832766A4BB" "58D0FB3206B6F859"')
+    $addedDeps = @(Get-GprojDependencies $gpWork | Where-Object { @(Get-GprojDependencies $gpHead) -notcontains $_ })
+    $rmLast = ((Remove-GprojDependencies $gpWork @('6B06D0832766A4BB')) -ceq $gpHead)
+    $rmFirst = ((Remove-GprojDependencies $gpFirst @('6b06d0832766a4bb')) -ceq $gpHead)
+    $dgRoot = Join-Path $env:TEMP "foreman-depguard-$PID"
+    New-Item -ItemType Directory -Path (Join-Path $dgRoot 'Prefabs\Structures\Houses') -Force | Out-Null
+    'x' | Out-File (Join-Path $dgRoot 'Prefabs\Structures\Houses\BWPV_FH01.et') -Encoding ascii
+    $noNew = New-Object 'System.Collections.Generic.HashSet[string]'
+    $otherNew = New-Object 'System.Collections.Generic.HashSet[string]'; [void]$otherNew.Add('Prefabs/Rocks/rock01.et')
+    $fhNew = New-Object 'System.Collections.Generic.HashSet[string]'; [void]$fhNew.Add('Prefabs/Structures/Houses/BWPV_FH01.et')
+    $uNone = Test-DependencyUsed -Guid '6B06D0832766A4BB' -NewPaths $noNew -Root $dgRoot
+    $uOther = Test-DependencyUsed -Guid '6B06D0832766A4BB' -NewPaths $otherNew -Root $dgRoot
+    $uFh = Test-DependencyUsed -Guid '6B06D0832766A4BB' -NewPaths $fhNew -Root $dgRoot
+    $uLost = Test-DependencyUsed -Guid '6B06D0832766A4BB' -NewPaths $fhNew -Root ''
+    Remove-Item $dgRoot -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Host "SMOKE: dependency guard -> added=$($addedDeps -join ',') strip-last=$rmLast strip-first=$rmFirst | used: nothing-new=$uNone other-addon=$uOther placed-from-it=$uFh addon-not-found=$uLost (expect 6B06D0832766A4BB/True/True | False/False/True/True)"
+    if (($addedDeps -join ',') -ne '6B06D0832766A4BB' -or -not $rmLast -or -not $rmFirst -or $uNone -or $uOther -or -not $uFh -or -not $uLost) {
+        Write-Host 'SMOKE: DEPENDENCY GUARD FAILED'
         exit 1
     }
     # prefab-loss guard (v0.25): the incident's exact signature, on fabricated layer text.
